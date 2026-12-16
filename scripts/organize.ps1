@@ -180,6 +180,51 @@ function New-HiddenJunction([string]$link, [string]$target) {
     if ($LASTEXITCODE -ne 0) { Write-Log "[WARN] junction created but could not be hidden: $link" }
 }
 
+# ---------- who is using a folder ----------
+# Index every module (exe/dll) loaded by every process we can read, once per run.
+# Catches the common blockers: the app itself, and DLLs injected into explorer.exe (shell extensions,
+# taskbar mods). Open data files (editor, Python, indexer) are not visible here; see Get-LockHint.
+$script:procIndex = $null
+function Get-Holders([string]$dir) {
+    if ($null -eq $script:procIndex) {
+        $script:procIndex = New-Object System.Collections.ArrayList
+        foreach ($p in Get-Process) {
+            try { foreach ($m in $p.Modules) { [void]$script:procIndex.Add(@($p.ProcessName, $p.Id, $m.FileName)) } } catch { }
+        }
+    }
+    $hits = @{}
+    foreach ($e in $script:procIndex) {
+        if ($e[2] -and $e[2].StartsWith($dir + '\', 'OrdinalIgnoreCase')) { $hits["$($e[0]).exe($($e[1]))"] = $e[0] }
+    }
+    return $hits
+}
+
+function Get-LockHint($holders, [int]$code) {
+    if ($holders.Count -gt 0) {
+        $names = ($holders.Keys | Sort-Object) -join ', '
+        if ($holders.Values -contains 'explorer') {
+            return "in use by $names. A DLL from this folder is loaded into Windows Explorer (shell extension or taskbar mod): quit the app from the tray, then Task Manager > Windows Explorer > Restart, and run again"
+        }
+        return "in use by $names: close them and run again"
+    }
+    if ($code -eq 32) {
+        return 'a file inside is open (editor, Python/Jupyter, a terminal whose current folder is in here, Windows Search, antivirus). Close them; to find the holder: Resource Monitor > CPU > Associated Handles, search the folder name'
+    }
+    if ($code -eq 5) {
+        return 'access denied: usually a DLL loaded into Explorer or another process. Quit the app from the tray and restart Windows Explorer; if it persists, sign out and in, or use Resource Monitor > Associated Handles'
+    }
+    return 'a program may still be open'
+}
+
+function Get-ErrorCode($ex) {
+    while ($ex) {
+        $c = $ex.HResult -band 0xFFFF
+        if ($c -eq 5 -or $c -eq 32) { return $c }
+        $ex = $ex.InnerException
+    }
+    return 0
+}
+
 # ---------- main ----------
 if (-not (Test-Path -LiteralPath $Plan)) { Write-Host "Plan not found: $Plan"; Read-Host 'Press Enter to close'; exit 1 }
 $rows = @(Import-Csv -LiteralPath $Plan -Encoding UTF8 | Where-Object { $_.Source -and -not $_.Source.Trim().StartsWith('#') })
@@ -190,21 +235,27 @@ if ($Verify) {
     foreach ($r in $rows) {
         $src = Norm $r.Source; $dst = Norm $r.Target; $mode = $r.Mode.Trim().ToLower()
         $problems = @()
-        if (-not (Test-Path -LiteralPath $dst)) { $problems += 'target missing' }
-        if ($mode -eq 'junction') {
-            if (-not (Test-Junction $src)) { $problems += 'no junction at old path' }
+        $dstOk = Test-Path -LiteralPath $dst -PathType Container
+        $srcJ  = Test-Junction $src
+        $srcReal = (Test-Path -LiteralPath $src) -and -not $srcJ
+        if ($srcJ -and -not $dstOk)         { $problems += 'junction exists but its target is missing' }
+        elseif (-not $dstOk -and $srcReal)  { $problems += 'not moved yet (still only at the old path)' }
+        elseif (-not $dstOk -and -not $srcReal) { $problems += 'MISSING at both paths - check the log and the .__moving folder' }
+        elseif ($dstOk -and $srcReal)       { $problems += 'partial: a real folder exists at both paths' }
+        elseif ($mode -eq 'junction') {
+            if (-not $srcJ) { $problems += 'moved, but no junction at the old path' }
             else {
                 $t = @((Get-Item -LiteralPath $src -Force).Target)[0]
                 if ($t.TrimEnd('\') -ne $dst) { $problems += "junction points to '$t'" }
             }
-        } elseif (Test-Path -LiteralPath $src) { $problems += 'old path still exists' }
+        } elseif ($srcJ) { $problems += 'plain mode, but a junction exists at the old path' }
         if (Test-Path -LiteralPath ($src + '.__moving')) { $problems += 'leftover .__moving folder' }
         if ($problems.Count -eq 0) { Write-Host "[ OK ] $src -> $dst" }
         else { Write-Host ("[BAD ] $src : " + ($problems -join '; ')); $bad++ }
     }
     Write-Host "Verify done. bad=$bad"
     Read-Host 'Press Enter to close'
-    exit
+    if ($bad -gt 0) { exit 1 } else { exit 0 }
 }
 
 $ok = 0; $skip = 0; $fail = 0
@@ -218,10 +269,20 @@ foreach ($r in $rows) {
         $problem = Get-RowProblem $src $dst $mode
         if ($problem) { Write-Log "[SKIP] $src : $problem"; $skip++; continue }
         $how = if (Test-SameVolume $src $dst) { 'rename' } else { 'copy-verify-delete' }
-        if ($DryRun) { Write-Log "[DRY ] $src -> $dst ($mode, $how)"; continue }
+        if ($DryRun) {
+            Write-Log "[DRY ] $src -> $dst ($mode, $how)"
+            $h = Get-Holders $src
+            if ($h.Count -gt 0) { Write-Log ("[WARN]   " + (Get-LockHint $h 0)) }
+            continue
+        }
 
         try { $result = Move-Tree $src $dst }
-        catch { Write-Log "[FAIL] $src : $($_.Exception.Message) (program still open?)"; $fail++; continue }
+        catch {
+            $code = Get-ErrorCode $_.Exception
+            Write-Log "[FAIL] $src : $($_.Exception.Message)"
+            Write-Log ("       -> " + (Get-LockHint (Get-Holders $src) $code))
+            $fail++; continue
+        }
 
         if ($mode -eq 'junction') {
             try { New-HiddenJunction $src $dst }
@@ -243,12 +304,13 @@ foreach ($r in $rows) {
         try { $result = Move-Tree $dst $src; Write-Log "[ OK ] moved back: $dst -> $src ($result)"; $ok++ }
         catch {
             if ($wasJunction) { New-HiddenJunction $src $dst }
-            Write-Log "[FAIL] cannot move back: $dst -- $($_.Exception.Message) (program still open?)"; $fail++
+            Write-Log "[FAIL] cannot move back: $dst -- $($_.Exception.Message)"
+            Write-Log ("       -> " + (Get-LockHint (Get-Holders $dst) (Get-ErrorCode $_.Exception))); $fail++
         }
     }
 }
 
 Write-Log "Done. ok=$ok skip=$skip fail=$fail"
-if ($fail -gt 0) { Write-Log 'Close the programs listed as FAIL and run again; finished items are skipped automatically.' }
+if ($fail -gt 0) { Write-Log 'Fix what each FAIL line says and run again; finished items are skipped automatically.' }
 if (-not $DryRun) { Write-Host "Log: $log" }
 Read-Host 'Press Enter to close'
