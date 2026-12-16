@@ -185,7 +185,8 @@ function New-HiddenJunction([string]$link, [string]$target) {
 # Catches the common blockers: the app itself, and DLLs injected into explorer.exe (shell extensions,
 # taskbar mods). Open data files (editor, Python, indexer) are not visible here; see Get-LockHint.
 $script:procIndex = $null
-function Get-Holders([string]$dir) {
+function Get-Holders([string]$dir, [switch]$Refresh) {
+    if ($Refresh) { $script:procIndex = $null }
     if ($null -eq $script:procIndex) {
         $script:procIndex = New-Object System.Collections.ArrayList
         foreach ($p in Get-Process) {
@@ -194,7 +195,7 @@ function Get-Holders([string]$dir) {
     }
     $hits = @{}
     foreach ($e in $script:procIndex) {
-        if ($e[2] -and $e[2].StartsWith($dir + '\', 'OrdinalIgnoreCase')) { $hits["$($e[0]).exe($($e[1]))"] = $e[0] }
+        if ($e[2] -and $e[2].StartsWith($dir + '\', 'OrdinalIgnoreCase')) { $hits["$($e[0]).exe($($e[1]))"] = @($e[0], $e[1]) }
     }
     return $hits
 }
@@ -202,7 +203,7 @@ function Get-Holders([string]$dir) {
 function Get-LockHint($holders, [int]$code) {
     if ($holders.Count -gt 0) {
         $names = ($holders.Keys | Sort-Object) -join ', '
-        if ($holders.Values -contains 'explorer') {
+        if (@($holders.Values | ForEach-Object { $_[0] }) -contains 'explorer') {
             return "in use by $names. A DLL from this folder is loaded into Windows Explorer (shell extension or taskbar mod): quit the app from the tray, then Task Manager > Windows Explorer > Restart, and run again"
         }
         return "in use by $names: close them and run again"
@@ -214,6 +215,33 @@ function Get-LockHint($holders, [int]$code) {
         return 'access denied: usually a DLL loaded into Explorer or another process. Quit the app from the tray and restart Windows Explorer; if it persists, sign out and in, or use Resource Monitor > Associated Handles'
     }
     return 'a program may still be open'
+}
+
+# Never offered for closing, whatever loaded the DLL.
+$criticalProcs = @('System', 'Idle', 'smss', 'csrss', 'wininit', 'winlogon', 'services', 'lsass', 'svchost',
+    'dwm', 'fontdrvhost', 'sihost', 'ctfmon', 'MsMpEng', 'SearchIndexer', 'conhost', 'powershell', 'pwsh')
+
+# Ask the user, close the processes that hold $dir, run $action, and always bring Explorer back.
+# Explorer is closed rather than restarted on purpose: on start it reloads shell extensions and would
+# lock the folder again, so the move has to happen while it is gone.
+function Invoke-FreeAndRetry([string]$dir, $holders, [scriptblock]$action) {
+    $targets = @($holders.Values | Where-Object { ($criticalProcs -notcontains $_[0]) -and ($_[1] -ne $PID) })
+    $skipped = @($holders.Values | Where-Object { ($criticalProcs -contains $_[0]) -or ($_[1] -eq $PID) })
+    if ($skipped.Count -gt 0) { Write-Log ("       system processes also hold it and will not be closed: " + (($skipped | ForEach-Object { $_[0] }) -join ', ')) }
+    if ($targets.Count -eq 0) { return $false }
+    $names = ($targets | ForEach-Object { "$($_[0])($($_[1]))" }) -join ', '
+    $ans = Read-Host "       Close $names and retry? Unsaved work in them is lost; Explorer comes back by itself. [y/N]"
+    if ($ans -notmatch '^[yY]') { return $false }
+    $hadExplorer = @($targets | ForEach-Object { $_[0] }) -contains 'explorer'
+    try {
+        foreach ($t in $targets) { Stop-Process -Id $t[1] -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Seconds 2
+        & $action
+        return $true
+    }
+    finally {
+        if ($hadExplorer -and -not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+    }
 }
 
 function Get-ErrorCode($ex) {
@@ -276,15 +304,27 @@ foreach ($r in $rows) {
             continue
         }
 
+        $result = $null
         try { $result = Move-Tree $src $dst }
         catch {
             $code = Get-ErrorCode $_.Exception
+            $h = Get-Holders $src -Refresh
             Write-Log "[FAIL] $src : $($_.Exception.Message)"
-            Write-Log ("       -> " + (Get-LockHint (Get-Holders $src) $code))
-            $fail++; continue
+            Write-Log ("       -> " + (Get-LockHint $h $code))
+            if ($h.Count -gt 0) {
+                try {
+                    $done = Invoke-FreeAndRetry $src $h {
+                        $script:retryResult = Move-Tree $src $dst
+                        # Link before Explorer comes back, so it finds its DLLs at the old path again.
+                        if ($mode -eq 'junction') { try { New-HiddenJunction $src $dst } catch { } }
+                    }
+                    if ($done) { $result = $script:retryResult; Write-Log "       retried after closing them: moved" }
+                } catch { Write-Log "       retry failed: $($_.Exception.Message)" }
+            }
+            if ($null -eq $result) { $fail++; continue }
         }
 
-        if ($mode -eq 'junction') {
+        if ($mode -eq 'junction' -and -not (Test-Junction $src)) {
             try { New-HiddenJunction $src $dst }
             catch {
                 if (Test-Junction $src) { Write-Log "[ OK ] $src -> $dst ($mode, $result; junction created with a warning)"; $ok++; continue }

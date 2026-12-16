@@ -38,6 +38,8 @@
 
 带右键菜单扩展的软件，挪完（联接还在原路径）右键菜单照常工作；如果软件提供“更改安装位置”，优先用它。
 
+脚本找到占用者时会询问是否关掉它们再重试（系统进程除外）。如果占用者是资源管理器，脚本会先结束它，趁这个空当挪走目录、建好联接，再把它启动回来。不能只“重启资源管理器”：它一启动就会重新加载右键菜单扩展，又把目录锁上。
+
 ## 别碰（脚本内置拒绝）
 
 - 盘符根目录本身、`Windows`、`Boot`、`Recovery`、`System Volume Information`、`$Recycle.Bin`、`$WINDOWS.~BT/~WS`、`$WinREAgent`、`$SysReset`、`Config.Msi`、`MSOCache`、`PerfLogs`。
