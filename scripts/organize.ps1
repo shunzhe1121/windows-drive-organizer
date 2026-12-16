@@ -1,20 +1,32 @@
-# organize.ps1 - move folders per plan.csv; leave a hidden junction at the old path when Mode=junction.
-# Registry, shortcuts and autostart entries keep pointing to the old path; Windows follows the junction.
-#   organize.ps1            run the plan
-#   organize.ps1 -DryRun    show what would happen, change nothing
-#   organize.ps1 -Undo      reverse the plan (remove junctions, move folders back)
-#   organize.ps1 -Verify    check every finished item: junction exists and points to the right target
-# plan.csv columns: Source,Target,Mode,Note   (Mode = junction | plain)
-param([switch]$Undo, [switch]$DryRun, [switch]$Verify)
+# organize.ps1 - move folders listed in a plan; optionally leave a hidden junction at the old path,
+# so registry entries, shortcuts and autostart keep working. Works on any local drive, C: included.
+#
+#   organize.ps1 [-Plan <path\plan.csv>]   run the plan (default: plan.csv next to this script)
+#   -DryRun   run every pre-check and print what would happen; changes nothing
+#   -Verify   check finished items: target exists, junction exists and points to the target
+#   -Undo     reverse the plan
+#
+# plan.csv columns: Source,Target,Mode,Note   Mode = junction | plain
+#   junction : move, then leave a hidden junction at Source (installed apps, games, app data)
+#   plain    : move only (portable apps, personal files)
+#
+# How a folder is moved:
+#   same volume  : rename. All or nothing; fails cleanly if a program holds a file open.
+#   cross volume : rename in place to "<name>.__moving" (fails if anything is open) -> robocopy /XJ
+#                  -> compare file count and bytes -> delete the staging copy -> link.
+#                  Any failure before the delete restores the original folder.
+param([string]$Plan = '', [switch]$Undo, [switch]$DryRun, [switch]$Verify)
 
-$plan = Join-Path $PSScriptRoot 'plan.csv'
-$log  = Join-Path $PSScriptRoot ('log-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Undo) {'-undo'} else {''}) + '.txt')
+if (-not $Plan) { $Plan = Join-Path $PSScriptRoot 'plan.csv' }
+$Plan    = [IO.Path]::GetFullPath($Plan)
+$planDir = Split-Path -Parent $Plan
+$log     = Join-Path $planDir ('log-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Undo) {'-undo'} else {''}) + '.txt')
 
-# Elevate once (moving under Program Files may need admin). DryRun never elevates.
+# ---------- elevation (moving under Program Files needs admin). DryRun/Verify never elevate ----------
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin -and -not $DryRun -and -not $Verify) {
-    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'))
+    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-Plan', ('"' + $Plan + '"'))
     if ($Undo) { $a += '-Undo' }
     Start-Process powershell -Verb RunAs -ArgumentList $a
     exit
@@ -25,32 +37,166 @@ function Write-Log([string]$msg) {
     if (-not $DryRun -and -not $Verify) { Add-Content -LiteralPath $log -Value $msg -Encoding UTF8 }
 }
 
+function Norm([string]$p) { return [IO.Path]::GetFullPath($p.Trim()).TrimEnd('\') }
+
 function Test-Junction([string]$p) {
     if (-not (Test-Path -LiteralPath $p)) { return $false }
-    $i = Get-Item -LiteralPath $p -Force
-    return [bool]($i.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    return [bool]((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
 }
 
-function Remove-JunctionOnly([string]$p) {
-    # rmdir on a junction removes the link, never the target's contents.
-    cmd /c rmdir "$p" | Out-Null
+# rmdir on a junction removes only the link. NEVER use Remove-Item -Recurse on a junction:
+# Windows PowerShell 5.1 follows it and deletes the real files in the target.
+function Remove-JunctionOnly([string]$p) { cmd /c rmdir "$p" | Out-Null }
+
+# rd /s does not follow junctions or symlinks; it removes the links themselves.
+function Remove-TreeSafe([string]$p) { cmd /c rd /s /q "$p" | Out-Null }
+
+function Get-Drive([string]$p) {
+    try { return New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($p)) } catch { return $null }
 }
 
-$rows = @(Import-Csv -LiteralPath $plan -Encoding UTF8 | Where-Object { $_.Source -and -not $_.Source.StartsWith('#') })
+function Test-SameVolume([string]$a, [string]$b) {
+    return [IO.Path]::GetPathRoot($a).ToUpper() -eq [IO.Path]::GetPathRoot($b).ToUpper()
+}
+
+# File count and bytes, never descending into junctions/symlinks. Reparse = links found inside.
+function Get-TreeStats([string]$root) {
+    $files = [long]0; $bytes = [long]0; $reparse = 0
+    $stack = New-Object System.Collections.Stack
+    $stack.Push((New-Object IO.DirectoryInfo $root))
+    while ($stack.Count -gt 0) {
+        $d = $stack.Pop()
+        foreach ($e in $d.EnumerateFileSystemInfos('*')) {
+            if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { $reparse++; continue }
+            if ($e -is [IO.DirectoryInfo]) { $stack.Push($e) } else { $files++; $bytes += $e.Length }
+        }
+    }
+    return [pscustomobject]@{ Files = $files; Bytes = $bytes; Reparse = $reparse }
+}
+
+# ---------- protected locations: the script refuses these no matter what the plan says ----------
+# Any path containing one of these folder names (exact match, any depth) is refused.
+$protectedNames = @(
+    'Windows', 'Boot', 'Recovery', 'System Volume Information', '$Recycle.Bin', '$WINDOWS.~BT', '$WINDOWS.~WS',
+    '$WinREAgent', '$SysReset', '$GetCurrent', 'Config.Msi', 'MSOCache', 'PerfLogs', 'WindowsApps', 'WpSystem',
+    'ModifiableWindowsApps', 'WUDownloadCache', 'Common Files', 'Microsoft', 'Microsoft Office', 'Microsoft.NET',
+    'Microsoft Visual Studio', 'Microsoft SDKs', 'Windows Kits', 'dotnet', 'Reference Assemblies', 'MSBuild',
+    'Windows Defender', 'Windows Defender Advanced Threat Protection', 'Windows Security', 'Windows NT',
+    'Windows Mail', 'Windows Media Player', 'Windows Photo Viewer', 'Windows Portable Devices', 'Windows Sidebar',
+    'WindowsPowerShell', 'PowerShell', 'Internet Explorer', 'Microsoft Update Health Tools', 'PackageManagement',
+    'NVIDIA Corporation', 'NVIDIA', 'AMD', 'Intel', 'Realtek'
+)
+# Folders directly inside a user profile that Windows itself tracks.
+$knownFolders = @('Desktop', 'Documents', 'Downloads', 'Pictures', 'Music', 'Videos', 'Favorites', 'Saved Games',
+    'Contacts', 'Links', 'Searches', '3D Objects', 'OneDrive', 'AppData')
+
+function Get-ProtectReason([string]$p) {
+    $root = [IO.Path]::GetPathRoot($p).TrimEnd('\')
+    if ($p -eq $root) { return 'drive root' }
+    $win = Norm $env:windir
+    if ($p -eq $win -or $p.StartsWith($win + '\', 'OrdinalIgnoreCase')) { return 'Windows folder' }
+    $segs = $p.Substring($root.Length).Trim('\').Split('\')
+    foreach ($s in $segs) { if ($protectedNames -contains $s) { return "system or shared component ('$s')" } }
+    $usersRoot = Norm (Split-Path -Parent $env:PUBLIC)
+    if ($p -eq $usersRoot) { return 'Users folder' }
+    if ($p.StartsWith($usersRoot + '\', 'OrdinalIgnoreCase')) {
+        $rel = $p.Substring($usersRoot.Length + 1).Split('\')
+        if ($rel.Count -eq 1) { return 'a whole user profile' }
+        if ($rel.Count -eq 2 -and ($knownFolders -contains $rel[1])) {
+            return "known folder '$($rel[1])': move it with Properties > Location instead"
+        }
+        if ($rel.Count -le 3 -and $rel[1] -eq 'AppData') { return 'AppData root (Local/Roaming/LocalLow)' }
+        if ($rel.Count -ge 4 -and $rel[1] -eq 'AppData' -and (@('Packages', 'Temp') -contains $rel[3])) {
+            return "AppData\$($rel[2])\$($rel[3]) (Store apps / temp)"
+        }
+    }
+    foreach ($v in @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial)) {
+        if ($v) { $o = Norm $v; if ($p -eq $o -or $p.StartsWith($o + '\', 'OrdinalIgnoreCase')) { return 'inside a OneDrive sync folder' } }
+    }
+    return $null
+}
+
+# ---------- pre-checks for one row (forward direction). Returns $null when the row may run ----------
+function Get-RowProblem($src, $dst, $mode) {
+    foreach ($p in @($src, $dst)) {
+        if ($p.StartsWith('\\')) { return "network path not supported: $p" }
+        $why = Get-ProtectReason $p
+        if ($why) { return "protected: $p ($why)" }
+    }
+    if ($dst.StartsWith($src + '\', 'OrdinalIgnoreCase')) { return 'target is inside source' }
+    if ($src.StartsWith($dst + '\', 'OrdinalIgnoreCase')) { return 'source is inside target' }
+    if (-not (Test-Path -LiteralPath $src -PathType Container)) { return 'source is not an existing folder' }
+    if (Test-Path -LiteralPath $dst) { return 'target already exists' }
+    $sd = Get-Drive $src; $td = Get-Drive $dst
+    if (-not $td -or -not $td.IsReady) { return 'target drive not available' }
+    if ($mode -eq 'junction') {
+        if ($sd.DriveFormat -ne 'NTFS') { return "junction needs NTFS at the source; $($sd.Name) is $($sd.DriveFormat). Use Mode=plain" }
+        if ($td.DriveType -ne 'Fixed') { return "junction target must be a fixed internal drive; $($td.Name) is $($td.DriveType)" }
+    }
+    return $null
+}
+
+# ---------- move a folder (rename on one volume, copy-verify-delete across volumes) ----------
+function Move-Tree([string]$from, [string]$to) {
+    $parent = [IO.Path]::GetDirectoryName($to)
+    if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+
+    if (Test-SameVolume $from $to) {
+        Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop
+        return 'renamed'
+    }
+
+    $s = Get-TreeStats $from
+    if ($s.Reparse -gt 0) { throw "contains $($s.Reparse) junction/symlink(s) inside; move this one by hand" }
+    $free = (Get-Drive $to).AvailableFreeSpace
+    if ($free -lt ($s.Bytes + 1GB)) { throw ('not enough free space on target: need {0:N1} GB' -f (($s.Bytes + 1GB) / 1GB)) }
+
+    # Lock probe + staging: a folder with open files cannot be renamed, so nothing is copied while in use.
+    $staging = $from + '.__moving'
+    if (Test-Path -LiteralPath $staging) { throw "leftover staging folder exists: $staging" }
+    Move-Item -LiteralPath $from -Destination $staging -ErrorAction Stop
+
+    robocopy "$staging" "$to" /E /COPY:DAT /DCOPY:DAT /XJ /R:1 /W:1 /NP /NFL /NDL /NJH /NJS | Out-Null
+    $rc = $LASTEXITCODE
+    $d = $null
+    if ($rc -lt 8 -and (Test-Path -LiteralPath $to)) { try { $d = Get-TreeStats $to } catch { $d = $null } }
+    if ($rc -ge 8 -or -not $d -or $d.Files -ne $s.Files -or $d.Bytes -ne $s.Bytes) {
+        if (Test-Path -LiteralPath $to) { Remove-TreeSafe $to }
+        Move-Item -LiteralPath $staging -Destination $from
+        throw "copy failed or did not match (robocopy=$rc); original restored"
+    }
+
+    Remove-TreeSafe $staging
+    if (Test-Path -LiteralPath $staging) {
+        Write-Log "[WARN] copied and verified, but could not fully delete $staging - safe to delete by hand"
+    }
+    return ('copied {0} files, {1:N1} GB, verified' -f $s.Files, ($s.Bytes / 1GB))
+}
+
+function New-HiddenJunction([string]$link, [string]$target) {
+    New-Item -ItemType Junction -Path $link -Target $target -ErrorAction Stop | Out-Null
+    cmd /c attrib +h /l "$link" | Out-Null
+}
+
+# ---------- main ----------
+if (-not (Test-Path -LiteralPath $Plan)) { Write-Host "Plan not found: $Plan"; Read-Host 'Press Enter to close'; exit 1 }
+$rows = @(Import-Csv -LiteralPath $Plan -Encoding UTF8 | Where-Object { $_.Source -and -not $_.Source.Trim().StartsWith('#') })
 if ($Undo) { [array]::Reverse($rows) }
+
 if ($Verify) {
     $bad = 0
     foreach ($r in $rows) {
-        $src = $r.Source.Trim(); $dst = $r.Target.Trim(); $mode = $r.Mode.Trim().ToLower()
+        $src = Norm $r.Source; $dst = Norm $r.Target; $mode = $r.Mode.Trim().ToLower()
         $problems = @()
         if (-not (Test-Path -LiteralPath $dst)) { $problems += 'target missing' }
         if ($mode -eq 'junction') {
             if (-not (Test-Junction $src)) { $problems += 'no junction at old path' }
             else {
                 $t = @((Get-Item -LiteralPath $src -Force).Target)[0]
-                if ($t.TrimEnd('\') -ne $dst.TrimEnd('\')) { $problems += "junction points to '$t'" }
+                if ($t.TrimEnd('\') -ne $dst) { $problems += "junction points to '$t'" }
             }
         } elseif (Test-Path -LiteralPath $src) { $problems += 'old path still exists' }
+        if (Test-Path -LiteralPath ($src + '.__moving')) { $problems += 'leftover .__moving folder' }
         if ($problems.Count -eq 0) { Write-Host "[ OK ] $src -> $dst" }
         else { Write-Host ("[BAD ] $src : " + ($problems -join '; ')); $bad++ }
     }
@@ -60,47 +206,41 @@ if ($Verify) {
 }
 
 $ok = 0; $skip = 0; $fail = 0
-
 foreach ($r in $rows) {
-    $src = $r.Source.Trim(); $dst = $r.Target.Trim(); $mode = $r.Mode.Trim().ToLower()
+    $src = Norm $r.Source; $dst = Norm $r.Target; $mode = $r.Mode.Trim().ToLower()
     if ($mode -ne 'junction' -and $mode -ne 'plain') { Write-Log "[FAIL] bad Mode '$mode': $src"; $fail++; continue }
 
     if (-not $Undo) {
-        if (Test-Junction $src)                       { Write-Log "[SKIP] already a junction: $src"; $skip++; continue }
-        if (-not (Test-Path -LiteralPath $src))       { Write-Log "[SKIP] source missing: $src"; $skip++; continue }
-        if (Test-Path -LiteralPath $dst)              { Write-Log "[SKIP] target exists: $dst"; $skip++; continue }
-        if ($DryRun) { Write-Log "[DRY ] $src -> $dst ($mode)"; continue }
+        if (Test-Junction $src) { Write-Log "[SKIP] already a junction: $src"; $skip++; continue }
+        if (-not (Test-Path -LiteralPath $src) -and (Test-Path -LiteralPath $dst)) { Write-Log "[SKIP] already moved: $src"; $skip++; continue }
+        $problem = Get-RowProblem $src $dst $mode
+        if ($problem) { Write-Log "[SKIP] $src : $problem"; $skip++; continue }
+        $how = if (Test-SameVolume $src $dst) { 'rename' } else { 'copy-verify-delete' }
+        if ($DryRun) { Write-Log "[DRY ] $src -> $dst ($mode, $how)"; continue }
 
-        $parent = [IO.Path]::GetDirectoryName($dst)
-        if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-        try {
-            # Same volume: a rename, so it either fully succeeds or does nothing.
-            Move-Item -LiteralPath $src -Destination $dst -ErrorAction Stop
-        } catch {
-            Write-Log "[FAIL] cannot move (program still open?): $src  -- $($_.Exception.Message)"; $fail++; continue
-        }
+        try { $result = Move-Tree $src $dst }
+        catch { Write-Log "[FAIL] $src : $($_.Exception.Message) (program still open?)"; $fail++; continue }
+
         if ($mode -eq 'junction') {
-            try {
-                New-Item -ItemType Junction -Path $src -Target $dst -ErrorAction Stop | Out-Null
-                cmd /c attrib +h /l "$src" | Out-Null
-            } catch {
-                Move-Item -LiteralPath $dst -Destination $src   # roll back this item
-                Write-Log "[FAIL] junction failed, moved back: $src  -- $($_.Exception.Message)"; $fail++; continue
+            try { New-HiddenJunction $src $dst }
+            catch {
+                try { Move-Tree $dst $src | Out-Null; Write-Log "[FAIL] junction failed, moved back: $src -- $($_.Exception.Message)" }
+                catch { Write-Log "[FAIL] junction failed AND move-back failed. Data is safe at $dst; recreate the link by hand: mklink /J `"$src`" `"$dst`"" }
+                $fail++; continue
             }
         }
-        Write-Log "[ OK ] $src -> $dst ($mode)"; $ok++
+        Write-Log "[ OK ] $src -> $dst ($mode, $result)"; $ok++
     }
     else {
-        if (-not (Test-Path -LiteralPath $dst))       { Write-Log "[SKIP] nothing to move back: $dst"; $skip++; continue }
+        if (-not (Test-Path -LiteralPath $dst)) { Write-Log "[SKIP] nothing to move back: $dst"; $skip++; continue }
         if ($DryRun) { Write-Log "[DRY ] undo $dst -> $src"; continue }
-        if (Test-Junction $src) { Remove-JunctionOnly $src }
-        if (Test-Path -LiteralPath $src)              { Write-Log "[FAIL] old path occupied: $src"; $fail++; continue }
-        try {
-            Move-Item -LiteralPath $dst -Destination $src -ErrorAction Stop
-            Write-Log "[ OK ] moved back: $dst -> $src"; $ok++
-        } catch {
-            if ($mode -eq 'junction') { New-Item -ItemType Junction -Path $src -Target $dst | Out-Null; cmd /c attrib +h /l "$src" | Out-Null }
-            Write-Log "[FAIL] cannot move back (program still open?): $dst  -- $($_.Exception.Message)"; $fail++
+        $wasJunction = Test-Junction $src
+        if ($wasJunction) { Remove-JunctionOnly $src }
+        if (Test-Path -LiteralPath $src) { Write-Log "[FAIL] old path occupied by a real folder: $src"; $fail++; continue }
+        try { $result = Move-Tree $dst $src; Write-Log "[ OK ] moved back: $dst -> $src ($result)"; $ok++ }
+        catch {
+            if ($wasJunction) { New-HiddenJunction $src $dst }
+            Write-Log "[FAIL] cannot move back: $dst -- $($_.Exception.Message) (program still open?)"; $fail++
         }
     }
 }

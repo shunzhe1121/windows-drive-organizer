@@ -1,7 +1,8 @@
-Source,Target,Mode,Note
-D:\Git,D:\Program Files\Git,junction,装在根目录的安装版软件
-D:\SomeLauncher,D:\Games\SomeLauncher,junction,游戏启动器
-D:\Program Files\Steam,D:\Games\Steam,junction,游戏平台从 Program Files 挪去 Games
-D:\AppCache,D:\ProgramData\AppCache,junction,软件缓存或数据目录
+﻿Source,Target,Mode,Note
+D:\Git,D:\Program Files\Git,junction,同盘：根目录的安装版软件归位
+D:\Program Files\Steam,D:\Games\Steam,junction,同盘：游戏平台挪去 Games
+D:\AppCache,D:\ProgramData\AppCache,junction,同盘：软件缓存或数据目录
+C:\Program Files\BigApp,D:\Program Files\BigApp,junction,跨盘：大软件挪出 C 盘（复制、校验、删除，再建联接）
+C:\Users\me\Documents\WeChat Files,D:\_Files\WeChat Files,junction,跨盘：建议优先用微信自带的存储位置设置
 D:\SomePortableTool,D:\Portable\SomePortableTool,plain,绿色软件（挪完重设开机自启）
 D:\my_code,D:\_Files\05-Code\my_code,plain,个人文件

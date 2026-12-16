@@ -1,65 +1,75 @@
 ---
 name: windows-drive-organizer
-description: 整理 Windows 数据盘（如 D 盘）：按“换电脑要带走 / 可重新下载的软件和游戏 / 软件数据 / 可清理 / 别碰”分类，个人数据集中到一个带走区，安装版软件用隐藏目录联接（junction）归拢、不改注册表。Use when asked to organize or tidy a Windows drive, consolidate scattered installed programs into Program Files, gather games or portable apps into one folder, or prepare a drive for moving to a new PC.
+description: 整理 Windows 上任意一块盘（系统盘 C:、数据盘、移动盘）：先查清换电脑必须带走的东西，再按“带走 / 安装版 / 绿色 / 游戏 / 软件数据 / 云同步 / 可清理 / 别碰”分类，个人数据集中到一个带走区，软件和游戏用隐藏目录联接（junction）归拢、不改注册表，可跨盘迁移，内置系统路径保护。Use when asked to organize or tidy any Windows drive, consolidate installed programs or games into one folder, move big apps off C:, or make sure nothing is lost before moving to a new PC.
 ---
 
-# Windows 数据盘整理
+# Windows 盘整理
 
-整理完的标准：根目录只剩几个用途固定的文件夹，其中一个是带走区，整个拷走就等于带走了全部个人数据。
+整理完要做到两点：
+1. 带走区里装着全部个人数据，换电脑只拷这一个文件夹（加上账号同步）。
+2. 每块盘的根目录只剩几个用途固定的文件夹，软件照常能用。
 
-## 默认目录模板（按用户习惯调整）
+C 盘和其他盘走同一套流程，区别只在系统保护和迁移方式。细节在两份参考文件里：
+- `references/carry-away-checklist.md`：带走完整性清单。**每次都要过一遍**，C 盘和账号层是最容易漏的地方。
+- `references/compatibility.md`：盘的角色、跨盘迁移、哪些不能用联接、内置的“别碰”名单。
 
-| 文件夹 | 放什么 | 换电脑时 |
+## 目录模板（默认，按用户习惯调整）
+
+| 位置 | 放什么 | 换电脑时 |
 |---|---|---|
-| `X:\_Files` | 所有个人数据：文档、代码、素材、配置备份 | **整个带走** |
-| `X:\Program Files`、`X:\Program Files (x86)` | 安装版软件 | 重新下载 |
-| `X:\Portable` | 绿色软件（免安装） | 重新下载 |
-| `X:\Games` | 游戏，以及只为游戏装的东西：启动器、对战平台、加速器 | 重新下载 |
-| `X:\ProgramData` | 软件的缓存和数据目录 | 不要 |
+| 数据盘 `\_Files` | 所有个人数据和配置备份（带走区，**全机只有一个**） | **整个带走** |
+| 各盘 `\Program Files`、`\Program Files (x86)` | 安装版软件 | 重新下载 |
+| 数据盘 `\Portable` | 绿色软件 | 重新下载 |
+| 数据盘 `\Games` | 游戏，以及启动器、对战平台、加速器 | 重新下载 |
+| 各盘 `\ProgramData` | 软件的缓存和数据目录 | 不要 |
+| 云同步文件夹 | OneDrive、网盘同步空间 | 原地不动，靠同步 |
+
+系统盘不在根目录新建分类文件夹。系统盘上的个人文件，要么用“属性 → 位置”把已知文件夹整体指到数据盘，要么挪进带走区。
 
 ## 核心原则
 
-1. **不改注册表。**安装版软件挪走后，在原路径留一个目录联接并设为隐藏。注册表、快捷方式、开机自启、服务仍指向老路径，Windows 会自动转到新位置。批量替换注册表路径改不全，漏一处就是查不出来的隐性故障。
-2. **能用软件自己的“更改位置”就用。**比如剪映的草稿路径、Steam 库文件夹、下载目录，优先在软件设置里改，不用联接。
-3. **绿色软件和个人文件直接挪，不留联接。**挪完提醒用户重新设开机自启。
-4. **认不出来的一律不动**，列出来问用户。
+1. **不改注册表。**软件挪走后，在原路径留一个隐藏的目录联接。批量替换注册表里的路径改不全，漏一处就是查不出来的故障。
+2. **能用软件自己的“更改位置”就用。**比如 Steam 库、微信和 QQ 的存储位置、剪映草稿目录、已知文件夹的“位置”选项卡。用不了才用联接。
+3. **数据库型的软件用它自己的导出功能**，不当普通文件夹拷（达芬奇、Lightroom、Zotero 等，见清单第 5 节）。
+4. **认不出来的一律不动**，列出来问用户。安全优先于整齐。
 
 ## 流程
 
-1. **盘点（只读）。**列出根目录、两个 Program Files 及可疑目录的前两层。不要对整盘跑 `du`：远程挂载的 Windows 盘读得很慢，会超时。把每一项归入七类：带走 / 安装版 / 绿色 / 游戏 / 软件数据 / 可清理 / 别碰。
-   - 重点挖**藏在软件目录里的个人数据**，例如剪映草稿（`JianyingPro Drafts`）、SSH 客户端会话配置、代理节点配置，以及项目里的 Agent 记忆目录（`.workbuddy`、`.claude` 等）。
-   - 两个同名项目要先对比，分清是源码、打包产物还是真的重复。
-2. **出模板和去向表**，交给用户确认。把需要用户拍板的单独列出来：疑似卸载残留、能从 GitHub 重新拉的源码克隆、空的 Obsidian 库这类东西。
-3. **挪个人数据和绿色软件。**同一分区内直接 `mv`，本质是重命名，要么整个成功，要么什么都不动。失败一般是程序还开着，就跳过并记下来。软件配置要复制一份备份到带走区。
-4. **清理。**只删用户确认过的东西。删空文件夹前先用 `ls -A` 确认真的空了。残留文件先看内容判断来源（比如 ini 里的更新地址），再决定删不删。
-5. **安装版、游戏、软件数据。**写进 `plan.csv`，用 `scripts/organize.ps1` 迁移。用户关掉相关程序后，按顺序运行 `0-preview` → `1-run` → `2-verify`，需要撤销时运行 `9-undo`。
-6. **收尾。**更新引用了旧路径的笔记、README 和索引。告诉用户还要手动做的事：重设开机自启、重建虚拟环境、在软件内改路径。
-
-## 别碰
-
-- `System Volume Information`、`$RECYCLE.BIN`。
-- 根目录里同名、后缀各不相同、同一时刻生成的一组文件（如 `kF3m….doc/.pdf/.vmdk/.xls`）。这是安全软件放的防勒索诱饵文件，动了会触发报警。
-- 来历不明的 `.dat`、`.ini`、`.db`。
-- 用户声明过不许碰的冷数据区。
+1. **带走清单（只读）。**按 `carry-away-checklist.md` 逐节检查。每项给出结论：拷进带走区 / 用软件导出 / 账号同步已覆盖。需要读系统盘用户目录时，先向用户要授权。
+2. **盘点（只读）。**列出每块目标盘根目录、两个 Program Files 及可疑目录的前两层，不要对整盘跑 `du`（远程挂载会超时）。再确认盘的角色：用 `Get-Volume` 或 `fsutil fsinfo volumeinfo` 查文件系统和盘的类型。
+   - 每一项归入八类：带走 / 安装版 / 绿色 / 游戏 / 软件数据 / 云同步 / 可清理 / 别碰。
+   - 重点挖**藏在软件目录里的个人数据**：草稿、会话配置、代理节点、存档、项目里的 Agent 记忆目录（`.workbuddy`、`.claude`）。
+   - 两个同名项目要对比，分清是源码、打包产物还是重复；代码仓库查有没有没推送的改动。
+3. **出模板和去向表**，交给用户确认。把需要拍板的单独列出来：疑似残留、能重新拉取的源码克隆、空的软件库、跨盘的大目录（标出大小）。
+4. **挪个人数据和绿色软件**（`plain`）。同一分区直接重命名；跨分区写进计划表，交给脚本处理。软件配置复制一份备份到带走区。
+5. **清理。**只删用户确认过的东西。删空文件夹前先用 `ls -A` 确认真的空了。残留先看内容判断来源，再决定删不删。系统盘的清理按 `compatibility.md` 最后一节做。
+6. **安装版、游戏、软件数据、跨盘迁移**：写进 `plan.csv`，用 `scripts/organize.ps1` 跑。让用户先关掉相关程序，然后依次运行 `0-preview` → `1-run` → `2-verify`；撤销用 `9-undo`。预览会把被保护的路径和不满足条件的行标成 `[SKIP]` 并给出原因。
+7. **收尾。**
+   - 更新引用旧路径的笔记、README 和索引。
+   - 列出要用户手动做的事：重设开机自启、重建虚拟环境、在软件里改路径、停用授权。
+   - 最后再对照带走清单确认一遍。
 
 ## 红线
 
-- **不要对联接用 `Remove-Item -Recurse`。**PowerShell 5.1 会顺着联接把目标里的真实文件删掉。删联接只能用 `cmd /c rmdir <path>`，它只删链接本身。
-- **只在同一分区内迁移。**跨分区要走这个顺序：复制 → 校验字节数和文件数 → 删源 → 建联接。robocopy 必须带 `/XJ`，否则会顺着已有联接复制，把已经搬走的东西又拷回来。
-- **虚拟环境要重建。**`.venv`、`uv_envs` 里写死了绝对路径，挪完必须重建。
-- **联接不是备份。**目标盘坏了，数据一样会丢。
+- **不要对联接用 `Remove-Item -Recurse`**：PowerShell 5.1 会顺着联接删掉真实文件。删联接用 `cmd /c rmdir`，删目录树用 `cmd /c rd /s /q`。
+- **跨分区迁移必须“复制 → 校验 → 再删”**，robocopy 要带 `/XJ`。文件夹里套着联接的，不自动搬。
+- **联接的目标只能是内置 NTFS 固定盘**；移动盘、exFAT、FAT32、网络盘上只能用 `plain`。
+- **虚拟环境**（`.venv`、`uv_envs`）写死了绝对路径，挪完要重建。
+- **联接不是备份。**带走区应该另外有一份拷贝或云同步。
+- **含凭据的配置备份**（SSH、代理节点、`.env`）只能放进私有仓库或加密存放。
 
 ## scripts/
 
-- `organize.ps1`：读取同目录的 `plan.csv`，列为 `Source,Target,Mode,Note`，其中 `Mode` 取 `junction` 或 `plain`。
-  - 支持 `-DryRun`（只预览）、`-Verify`（检查联接存在且指向正确）、`-Undo`（撤销）。
-  - 幂等：已完成的项会自动跳过；单项建联接失败会自动挪回。
-  - 每次运行在同目录写 `log-*.txt`。
-  - 脚本本身是纯 ASCII，计划表用 UTF-8 读取，可以放中文路径。
+- `organize.ps1`：读取计划表（默认是同目录的 `plan.csv`，也可以用 `-Plan` 指定），列为 `Source,Target,Mode,Note`，`Mode` 取 `junction` 或 `plain`。
+  - 同分区重命名；跨分区复制、比对文件数和字节数、再删除，任何一步失败都恢复原样。
+  - 内置系统路径保护、NTFS 和固定盘检查、空间检查；`-DryRun`、`-Verify`、`-Undo`；幂等；每次运行写日志。
+  - 脚本本身是纯 ASCII，计划表按 UTF-8 读取，可以放中文路径。
 - `plan.example.csv`：计划表示例。
 - `0-preview.bat`、`1-run.bat`、`2-verify.bat`、`9-undo.bat`：双击运行的入口，需要时自动请求管理员权限。
 
 ## 借鉴
 
 - ComposioHQ/awesome-claude-skills · file-organizer：先出方案、确认后再执行、全程留日志。
-- tamer1an · windows-disk-relocation、SethGammon/Citadel · houseclean、agensi · Disk Relocation：用联接迁移、robocopy `/XJ`、迁移后校验联接指向。
+- tamer1an · windows-disk-relocation：缓存走环境变量重定向，已知文件夹走 Windows 的“位置”选项卡。
+- SethGammon/Citadel · houseclean、agensi · Disk Relocation：用联接迁移、robocopy `/XJ`、迁移后校验，认不出的不动。
+- DenersonNobre/Cutler · windows-junction：联接是迁移不是备份；PowerShell 5.1 递归删除会顺着联接删掉真实文件。
