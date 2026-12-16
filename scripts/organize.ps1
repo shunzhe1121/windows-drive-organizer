@@ -175,7 +175,9 @@ function Move-Tree([string]$from, [string]$to) {
 
 function New-HiddenJunction([string]$link, [string]$target) {
     New-Item -ItemType Junction -Path $link -Target $target -ErrorAction Stop | Out-Null
-    cmd /c attrib +h /l "$link" | Out-Null
+    # Hiding is cosmetic: a failure here must not trigger a rollback.
+    cmd /c attrib +h /l "$link" 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Log "[WARN] junction created but could not be hidden: $link" }
 }
 
 # ---------- main ----------
@@ -224,6 +226,7 @@ foreach ($r in $rows) {
         if ($mode -eq 'junction') {
             try { New-HiddenJunction $src $dst }
             catch {
+                if (Test-Junction $src) { Write-Log "[ OK ] $src -> $dst ($mode, $result; junction created with a warning)"; $ok++; continue }
                 try { Move-Tree $dst $src | Out-Null; Write-Log "[FAIL] junction failed, moved back: $src -- $($_.Exception.Message)" }
                 catch { Write-Log "[FAIL] junction failed AND move-back failed. Data is safe at $dst; recreate the link by hand: mklink /J `"$src`" `"$dst`"" }
                 $fail++; continue
