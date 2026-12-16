@@ -49,6 +49,25 @@ C 盘和其他盘走同一套流程，区别只在系统保护和迁移方式。
    - 列出要用户手动做的事：重设开机自启、重建虚拟环境、在软件里改路径、停用授权。
    - 最后再对照带走清单确认一遍。
 
+## Agent 直接调用脚本
+
+Agent 自己能在 Windows 上执行 PowerShell 时，不用让用户双击 bat，直接这样调用：
+
+```powershell
+# 1. 预览：读输出里的 [SKIP] / [WARN]
+& powershell -NoProfile -ExecutionPolicy Bypass -File <...>\organize.ps1 -Plan <plan.csv> -DryRun -NoPause
+# 2. 执行：退出码 0 = 全部成功，1 = 有失败
+& powershell -NoProfile -ExecutionPolicy Bypass -File <...>\organize.ps1 -Plan <plan.csv> -NoPause -NoElevate
+# 3. 自检：退出码 0 = 全部 [ OK ]
+& powershell -NoProfile -ExecutionPolicy Bypass -File <...>\organize.ps1 -Plan <plan.csv> -Verify -NoPause
+```
+
+- `-NoPause`：不等回车、不提问。遇到占用时只列出占用的进程，不会去关。
+- `-NoElevate`：不另开管理员窗口，否则 Agent 看不到那个窗口的输出。权限不够的项会以 `[FAIL]` 报出来。
+- **`-Yes` 会直接关掉占用进程**（包括资源管理器，用户没保存的东西会丢）。必须先把上一轮列出的占用进程原样给用户看，等用户同意后才能加。
+- 挪系统盘 Program Files 下的东西需要管理员权限：要么 Agent 本身以管理员身份运行，要么让用户双击 `1-run.bat` 并确认 UAC。**Agent 不能替用户批准 UAC。**
+- Agent 跑在沙盒或受限令牌里时（改名或删除返回错误码 5，看不到进程列表），脚本无能为力：如实告诉用户需要放开权限，或者改由用户双击运行。
+
 ## 红线
 
 - **不要对联接用 `Remove-Item -Recurse`**：PowerShell 5.1 会顺着联接删掉真实文件。删联接用 `cmd /c rmdir`，删目录树用 `cmd /c rd /s /q`。
@@ -66,6 +85,7 @@ C 盘和其他盘走同一套流程，区别只在系统保护和迁移方式。
   - 脚本本身是纯 ASCII，计划表按 UTF-8 读取，可以放中文路径。
 - `plan.example.csv`：计划表示例。
 - `0-preview.bat`、`1-run.bat`、`2-verify.bat`、`9-undo.bat`：双击运行的入口，需要时自动请求管理员权限。
+- 无人值守参数：`-NoPause`、`-NoElevate`、`-Yes`，用法见上面“Agent 直接调用脚本”。
 
 ## 借鉴
 

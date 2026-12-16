@@ -6,6 +6,13 @@
 #   -Verify   check finished items: target exists, junction exists and points to the target
 #   -Undo     reverse the plan
 #
+# For agents and other non-interactive callers:
+#   -NoPause    never wait for Enter or ask questions; exit code 0 = clean, 1 = something failed/bad
+#   -NoElevate  do not open a separate admin window (its output would be invisible to the caller);
+#               run with the current rights and report what failed
+#   -Yes        close the processes that hold a folder and retry, without asking. Only pass this after
+#               the user has seen the holder list from a previous run and agreed.
+#
 # plan.csv columns: Source,Target,Mode,Note   Mode = junction | plain
 #   junction : move, then leave a hidden junction at Source (installed apps, games, app data)
 #   plain    : move only (portable apps, personal files)
@@ -15,7 +22,7 @@
 #   cross volume : rename in place to "<name>.__moving" (fails if anything is open) -> robocopy /XJ
 #                  -> compare file count and bytes -> delete the staging copy -> link.
 #                  Any failure before the delete restores the original folder.
-param([string]$Plan = '', [switch]$Undo, [switch]$DryRun, [switch]$Verify)
+param([string]$Plan = '', [switch]$Undo, [switch]$DryRun, [switch]$Verify, [switch]$NoPause, [switch]$NoElevate, [switch]$Yes)
 
 if (-not $Plan) { $Plan = Join-Path $PSScriptRoot 'plan.csv' }
 $Plan    = [IO.Path]::GetFullPath($Plan)
@@ -25,12 +32,15 @@ $log     = Join-Path $planDir ('log-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $
 # ---------- elevation (moving under Program Files needs admin). DryRun/Verify never elevate ----------
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin -and -not $DryRun -and -not $Verify) {
+if (-not $isAdmin -and -not $DryRun -and -not $Verify -and -not $NoElevate) {
     $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-Plan', ('"' + $Plan + '"'))
     if ($Undo) { $a += '-Undo' }
+    if ($Yes)  { $a += '-Yes' }
     Start-Process powershell -Verb RunAs -ArgumentList $a
     exit
 }
+
+function Wait-Close { if (-not $NoPause) { Read-Host 'Press Enter to close' | Out-Null } }
 
 function Write-Log([string]$msg) {
     Write-Host $msg
@@ -230,8 +240,12 @@ function Invoke-FreeAndRetry([string]$dir, $holders, [scriptblock]$action) {
     if ($skipped.Count -gt 0) { Write-Log ("       system processes also hold it and will not be closed: " + (($skipped | ForEach-Object { $_[0] }) -join ', ')) }
     if ($targets.Count -eq 0) { return $false }
     $names = ($targets | ForEach-Object { "$($_[0])($($_[1]))" }) -join ', '
-    $ans = Read-Host "       Close $names and retry? Unsaved work in them is lost; Explorer comes back by itself. [y/N]"
-    if ($ans -notmatch '^[yY]') { return $false }
+    if (-not $Yes) {
+        if ($NoPause) { Write-Log "       holders: $names. To close them and retry, run again with -Yes (after the user agrees)"; return $false }
+        $ans = Read-Host "       Close $names and retry? Unsaved work in them is lost; Explorer comes back by itself. [y/N]"
+        if ($ans -notmatch '^[yY]') { return $false }
+    }
+    Write-Log "       closing: $names"
     $hadExplorer = @($targets | ForEach-Object { $_[0] }) -contains 'explorer'
     try {
         foreach ($t in $targets) { Stop-Process -Id $t[1] -Force -ErrorAction SilentlyContinue }
@@ -254,7 +268,7 @@ function Get-ErrorCode($ex) {
 }
 
 # ---------- main ----------
-if (-not (Test-Path -LiteralPath $Plan)) { Write-Host "Plan not found: $Plan"; Read-Host 'Press Enter to close'; exit 1 }
+if (-not (Test-Path -LiteralPath $Plan)) { Write-Host "Plan not found: $Plan"; Wait-Close; exit 1 }
 $rows = @(Import-Csv -LiteralPath $Plan -Encoding UTF8 | Where-Object { $_.Source -and -not $_.Source.Trim().StartsWith('#') })
 if ($Undo) { [array]::Reverse($rows) }
 
@@ -282,7 +296,7 @@ if ($Verify) {
         else { Write-Host ("[BAD ] $src : " + ($problems -join '; ')); $bad++ }
     }
     Write-Host "Verify done. bad=$bad"
-    Read-Host 'Press Enter to close'
+    Wait-Close
     if ($bad -gt 0) { exit 1 } else { exit 0 }
 }
 
@@ -353,4 +367,6 @@ foreach ($r in $rows) {
 Write-Log "Done. ok=$ok skip=$skip fail=$fail"
 if ($fail -gt 0) { Write-Log 'Fix what each FAIL line says and run again; finished items are skipped automatically.' }
 if (-not $DryRun) { Write-Host "Log: $log" }
-Read-Host 'Press Enter to close'
+if (-not $isAdmin -and $fail -gt 0) { Write-Log 'Note: not running as administrator; moves under Program Files may need it.' }
+Wait-Close
+if ($fail -gt 0) { exit 1 } else { exit 0 }
