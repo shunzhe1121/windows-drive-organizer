@@ -28,7 +28,7 @@ Agent 会按这个顺序做，**要你拍板的地方都会用提问工具问你
 2. **盘点**：列出盘上的内容，分成八类：带走 / 安装版 / 绿色 / 游戏 / 软件数据 / 云同步 / 可清理 / 别碰。
 3. **出去向表** → 问你确认。
 4. **挪个人数据和绿色软件**。
-5. **清理** → 删之前先给你看清单。
+5. **清理** → 删之前先给你看清单。可再生的（虚拟环境、缓存）和可能不可再生的（自己训练的模型、成片、Agent 记忆）分开列。删的东西先进 `_to_delete` 文件夹，你确认没问题、自己删掉它之后才算真删。
 6. **用脚本迁移安装版软件和游戏**；目录被占用时，会先问你能不能关掉占用它的进程。
 7. **收尾**：告诉你还要手动做的事，比如重设开机自启、重建 Python 虚拟环境。
 
@@ -71,6 +71,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\organize.ps1 -Plan <
 | `-NoPause` | 不等回车、不提问，靠退出码报结果：0 = 成功，1 = 有失败（给 Agent 和自动化用） |
 | `-NoElevate` | 不另开管理员窗口，用当前权限运行 |
 | `-Yes` | 直接关掉占用目录的进程再重试。**会丢掉那些程序里没保存的内容**，确认过再用 |
+
+### 可恢复删除
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\quarantine.ps1 -Path 'D:\旧东西','D:\另一个'
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\quarantine.ps1 -Restore 'D:\_to_delete\20261216-120000'
+```
+
+东西会被挪进同一个盘的 `_to_delete\时间戳\`，同时生成清单。检查没问题后，自己删掉这个文件夹，空间才会释放；在那之前随时可以还原。
 
 ## 常见问题
 

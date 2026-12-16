@@ -195,12 +195,15 @@ function New-HiddenJunction([string]$link, [string]$target) {
 # Catches the common blockers: the app itself, and DLLs injected into explorer.exe (shell extensions,
 # taskbar mods). Open data files (editor, Python, indexer) are not visible here; see Get-LockHint.
 $script:procIndex = $null
+$script:uninspected = 0
 function Get-Holders([string]$dir, [switch]$Refresh) {
     if ($Refresh) { $script:procIndex = $null }
     if ($null -eq $script:procIndex) {
         $script:procIndex = New-Object System.Collections.ArrayList
+        $script:uninspected = 0
         foreach ($p in Get-Process) {
-            try { foreach ($m in $p.Modules) { [void]$script:procIndex.Add(@($p.ProcessName, $p.Id, $m.FileName)) } } catch { }
+            try { foreach ($m in $p.Modules) { [void]$script:procIndex.Add(@($p.ProcessName, $p.Id, $m.FileName)) } }
+            catch { if ($p.Id -gt 4) { $script:uninspected++ } }
         }
     }
     $hits = @{}
@@ -216,15 +219,17 @@ function Get-LockHint($holders, [int]$code) {
         if (@($holders.Values | ForEach-Object { $_[0] }) -contains 'explorer') {
             return "in use by $names. A DLL from this folder is loaded into Windows Explorer (shell extension or taskbar mod): quit the app from the tray, then Task Manager > Windows Explorer > Restart, and run again"
         }
-        return "in use by $names: close them and run again"
+        return "in use by ${names}: close them and run again"
     }
+    $blind = ''
+    if ($script:uninspected -gt 20) { $blind = " ($($script:uninspected) processes could not be inspected with the current rights; run as administrator to see who holds it)" }
     if ($code -eq 32) {
-        return 'a file inside is open (editor, Python/Jupyter, a terminal whose current folder is in here, Windows Search, antivirus). Close them; to find the holder: Resource Monitor > CPU > Associated Handles, search the folder name'
+        return 'a file inside is open (editor, Python/Jupyter, a terminal whose current folder is in here, Windows Search, antivirus). Close them; to find the holder: Resource Monitor > CPU > Associated Handles, search the folder name' + $blind
     }
     if ($code -eq 5) {
-        return 'access denied: usually a DLL loaded into Explorer or another process. Quit the app from the tray and restart Windows Explorer; if it persists, sign out and in, or use Resource Monitor > Associated Handles'
+        return 'access denied: usually a DLL loaded into Explorer or another process. Quit the app from the tray and restart Windows Explorer; if it persists, sign out and in, or use Resource Monitor > Associated Handles' + $blind
     }
-    return 'a program may still be open'
+    return 'a program may still be open' + $blind
 }
 
 # Never offered for closing, whatever loaded the DLL.
@@ -258,10 +263,16 @@ function Invoke-FreeAndRetry([string]$dir, $holders, [scriptblock]$action) {
     }
 }
 
+# PowerShell often rethrows file errors with its own message and no Win32 code, so also look at
+# the exception type and message text. Chinese patterns are \u escapes to keep this file ASCII.
 function Get-ErrorCode($ex) {
     while ($ex) {
         $c = $ex.HResult -band 0xFFFF
         if ($c -eq 5 -or $c -eq 32) { return $c }
+        if ($ex -is [UnauthorizedAccessException]) { return 5 }
+        $m = [string]$ex.Message
+        if ($m -match 'in use|used by another process|\u6B63\u5728\u4F7F\u7528|\u53E6\u4E00\u4E2A\u8FDB\u7A0B') { return 32 }
+        if ($m -match 'denied|\u62D2\u7EDD') { return 5 }
         $ex = $ex.InnerException
     }
     return 0
